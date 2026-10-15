@@ -167,6 +167,7 @@ exports.syncPublicSettings = onDocumentWritten("settings/general", async (event)
   const after = event.data && event.data.after && event.data.after.exists ? event.data.after.data() : {};
   await db.collection("settings").doc("public").set({
     maintenanceMode: !!after.maintenanceMode,
+    transferDisabled: !!after.transferDisabled,
     invoiceIban: after.invoiceIban || "",
     invoiceEmail: after.invoiceEmail || "",
     invoicePhone: after.invoicePhone || "",
@@ -392,6 +393,7 @@ exports.createOrder = onCall(async (request) => {
     amount,
     // Kartu ponúkneme len vtedy, keď je platba kartou zapnutá v nastaveniach.
     cardPaymentAvailable: settings.cardPaymentEnabled === true,
+    transferDisabled: settings.transferDisabled === true,
     breakdown: {
       basePrice,
       groupSize,
@@ -1424,6 +1426,11 @@ exports.sendPaymentInstructions = onCall(async (request) => {
   }
 
   const settings = await getSettings();
+  // Vypnutý prevod sa týka nových objednávok; kto ho už zvolil, môže si
+  // pokyny nechať poslať znova.
+  if (settings.transferDisabled === true && order.paymentMethodChosen !== "transfer") {
+    throw new HttpsError("failed-precondition", "Platby bankovým prevodom sú dočasne vypnuté. Zaplaťte prosím kartou.");
+  }
   const workshop = WORKSHOPS_QUIZ[order.workshopId];
 
   await sendPaymentInstructionsEmail({
@@ -4786,10 +4793,15 @@ exports.marketingStats = onRequest({ cors: true }, async (req, res) => {
       .where("createdAt", "<=", doDatum)
       .get();
 
-    let uhradene = 0, cakajuce = 0, trzby = 0, darceky = 0;
+    let uhradene = 0, cakajuce = 0, trzby = 0, darceky = 0, objednavkySpolu = 0, darovane = 0;
     const podlaKurzu = {}, podlaPlatby = {}, podlaZdroja = {}, kupony = {};
     objednavkySnap.docs.forEach((doc) => {
       const o = doc.data() || {};
+      // Ručne a hromadne darované kódy nie sú predaj — nikto si ich
+      // neobjednal. Keby sa rátali, 40 darovaných prístupov by vyzeralo
+      // ako 40 objednávok a konverzia z návštevy by stratila zmysel.
+      if (o.manual) { darovane++; return; }
+      objednavkySpolu++;
       const suma = Number(o.amount) || 0;
       const zaplatene = o.status === "code_sent";
       if (zaplatene) { uhradene++; trzby += suma; } else if (o.status === "pending_payment") cakajuce++;
@@ -4913,13 +4925,14 @@ exports.marketingStats = onRequest({ cors: true }, async (req, res) => {
         hodiny,
       },
       predaj: {
-        objednavkySpolu: objednavkySnap.size,
+        objednavkySpolu,
         uhradene,
         cakajuceNaUhradu: cakajuce,
         trzby: zaokruhli(trzby),
         priemernaUhradenaObjednavka: uhradene ? zaokruhli(trzby / uhradene) : null,
-        konverziaZNavstevnikaVPercentach: unikatni ? zaokruhli((objednavkySnap.size / unikatni) * 100) : null,
+        konverziaZNavstevnikaVPercentach: unikatni ? zaokruhli((objednavkySpolu / unikatni) * 100) : null,
         darcekoveObjednavky: darceky,
+        darovanePristupy: darovane,
         podlaKurzu, podlaSposobuPlatby: podlaPlatby, podlaZdroja,
       },
       zlavoveKody: zlavoveKody.sort((a, b) => b.trzby - a.trzby),
@@ -4938,4 +4951,227 @@ exports.marketingStats = onRequest({ cors: true }, async (req, res) => {
     console.error("marketingStats zlyhalo:", err);
     res.status(500).json({ chyba: "Údaje sa nepodarilo pripraviť." });
   }
+});
+
+// =====================================================================
+//  Hromadné darovanie prístupových kódov
+// ---------------------------------------------------------------------
+//  Napríklad poďakovanie účastníkom offline workshopov: zo zoznamu mien
+//  a e-mailov vytvorí každému vlastný kód a pošle mu e-mail s
+//  poďakovaním. Objednávky majú nulovú sumu a príznaky manual + bulkBatch,
+//  takže nezvyšujú tržby a v štatistikách sa dajú odlíšiť od predaja.
+//
+//  Na rozdiel od uvítacieho e-mailu nehovorí "ďakujeme, že ste si zakúpili
+//  kurz" — títo ľudia nič nekúpili. A na rozdiel od neho chybu odoslania
+//  nezhltne: pri hromadnom posielaní musí byť jasné, komu e-mail prišiel.
+// =====================================================================
+
+const DEFAULT_GIFT_CODE_EMAIL_TEMPLATE = documentEmailShell(`          <tr>
+            <td style="padding:36px 40px 8px;">
+              <p style="margin:0 0 18px;font-size:17px;line-height:1.6;color:#10322f;">Dobrý deň, <strong>{{to_name}}</strong>,</p>
+              <p style="margin:0 0 8px;font-size:17px;line-height:1.6;color:#10322f;white-space:pre-line;">{{custom_message}}</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:8px 40px 8px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                <tr>
+                  <td align="center" style="background-color:#e7f0ea;border:2px solid #1e6a53;border-radius:12px;padding:20px;">
+                    <div style="font-size:11px;letter-spacing:.15em;color:#33514c;text-transform:uppercase;margin-bottom:8px;">Váš prístupový kód</div>
+                    <div style="font-family:Georgia,'Times New Roman',serif;font-size:30px;font-weight:bold;letter-spacing:.12em;color:#10322f;">{{code}}</div>
+                    <div style="font-size:13px;color:#33514c;margin-top:8px;">Kurz: {{workshop_title}}</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px 40px 8px;">
+              <p style="margin:0 0 12px;font-size:15px;font-weight:bold;color:#10322f;">Ako začať:</p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                <tr>
+                  <td width="32" valign="top" style="padding-bottom:10px;"><div style="width:22px;height:22px;border-radius:50%;background-color:#12554a;color:#fdfaf4;font-size:13px;font-weight:bold;text-align:center;line-height:22px;">1</div></td>
+                  <td valign="top" style="padding-bottom:10px;font-size:15px;line-height:1.55;color:#10322f;">Kliknite na zelené tlačidlo nižšie — kód sa do prihlásenia vyplní sám.</td>
+                </tr>
+                <tr>
+                  <td width="32" valign="top" style="padding-bottom:10px;"><div style="width:22px;height:22px;border-radius:50%;background-color:#12554a;color:#fdfaf4;font-size:13px;font-weight:bold;text-align:center;line-height:22px;">2</div></td>
+                  <td valign="top" style="padding-bottom:10px;font-size:15px;line-height:1.55;color:#10322f;">Napíšte svoje meno a stlačte „Vstúpiť do kurzu".</td>
+                </tr>
+                <tr>
+                  <td width="32" valign="top"><div style="width:22px;height:22px;border-radius:50%;background-color:#12554a;color:#fdfaf4;font-size:13px;font-weight:bold;text-align:center;line-height:22px;">3</div></td>
+                  <td valign="top" style="font-size:15px;line-height:1.55;color:#10322f;">Kurzom si prejdete vlastným tempom — kedykoľvek sa môžete vrátiť presne tam, kde ste skončili.</td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding:28px 40px 8px;">
+              <a href="{{login_url}}" style="display:inline-block;background-color:#12554a;color:#fdfaf4;text-decoration:none;font-size:16px;font-weight:bold;padding:14px 36px;border-radius:999px;">Otvoriť kurz</a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 40px 0;">
+              <p style="margin:0;font-size:14px;line-height:1.6;color:#33514c;text-align:center;">{{valid_until}}</p>
+            </td>
+          </tr>`, "#1e6a53");
+
+/** Pošle e-mail s darovaným kódom. Na rozdiel od uvítacieho chybu vráti. */
+async function sendGiftCodeEmail({ to, name, code, workshopId, workshopTitle, message, subject, validUntil }) {
+  let ok = true;
+  let error = null;
+  try {
+    const { transporter, cfg } = await getSmtpTransporter();
+    const html = renderDocumentEmailHtml(DEFAULT_GIFT_CODE_EMAIL_TEMPLATE, {
+      to_name: name,
+      code,
+      workshop_title: workshopTitle,
+      custom_message: message,
+      login_url: "https://kurzy.digistart.sk/prihlasenie.html?kod=" + encodeURIComponent(code),
+      valid_until: validUntil ? "Prístup ku kurzu máte do " + validUntil + "." : "",
+    });
+    await transporter.sendMail(buildMailOptions(cfg, { to, subject, html }));
+  } catch (err) {
+    ok = false;
+    error = String((err && err.message) || err).slice(0, 300);
+    console.error("Odoslanie darovaného kódu zlyhalo:", to, err);
+  }
+  try {
+    await db.collection("mail").add({
+      to, code, codes: [code], workshopId, kind: "gift",
+      status: ok ? "sent" : "failed", via: "smtp", error,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  } catch (err) {
+    console.error("Nepodarilo sa zapísať záznam o e-maile:", err);
+  }
+  return { ok, error };
+}
+
+const BULK_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const BULK_MAX = 100;
+
+exports.bulkGenerateCodes = onCall({ timeoutSeconds: 540 }, async (request) => {
+  if (request.auth?.token?.admin !== true) {
+    throw new HttpsError("permission-denied", "Len administrátor môže darovať kódy.");
+  }
+  const { workshopId, batchName, subject, message, rows, dryRun } = request.data || {};
+  if (!workshopId || !WORKSHOPS_QUIZ[workshopId]) {
+    throw new HttpsError("invalid-argument", "Neznámy kurz.");
+  }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new HttpsError("invalid-argument", "Zoznam je prázdny.");
+  }
+  if (rows.length > BULK_MAX) {
+    throw new HttpsError("invalid-argument", "Naraz sa dá spracovať najviac " + BULK_MAX + " ľudí.");
+  }
+  const sprava = String(message || "").trim().slice(0, 3000);
+  const predmet = String(subject || "").trim().slice(0, 200);
+  const skupina = String(batchName || "").trim().slice(0, 120) || "Hromadne darované kódy";
+  if (!dryRun && (!sprava || !predmet)) {
+    throw new HttpsError("invalid-argument", "Chýba predmet alebo text e-mailu.");
+  }
+
+  // ---- kontrola zoznamu ----
+  const videne = new Set();
+  const plan = rows.map((r) => {
+    const emailPovodny = String((r && r.email) || "").trim();
+    const email = emailPovodny.toLowerCase();
+    const firstName = String((r && r.firstName) || "").trim().slice(0, 60);
+    const lastName = String((r && r.lastName) || "").trim().slice(0, 60);
+    let stav = "ok";
+    if (!firstName) stav = "chyba-meno";
+    else if (!BULK_EMAIL_RE.test(email)) stav = "chyba-email";
+    else if (videne.has(email)) stav = "duplicita";
+    videne.add(email);
+    return { firstName, lastName, email, emailPovodny, stav };
+  });
+
+  // Kto už k tomuto kurzu prístup má, nedostane druhý kód — aj keby sa
+  // hromadné odoslanie spustilo omylom dvakrát.
+  for (const p of plan) {
+    if (p.stav !== "ok") continue;
+    const varianty = Array.from(new Set([p.email, p.emailPovodny]));
+    for (const e of varianty) {
+      const snap = await db.collection("orders")
+        .where("email", "==", e)
+        .where("workshopId", "==", workshopId)
+        .where("status", "==", "code_sent")
+        .limit(1).get();
+      if (!snap.empty) { p.stav = "uz-ma-pristup"; break; }
+    }
+  }
+
+  const verejne = (p) => ({ firstName: p.firstName, lastName: p.lastName, email: p.email, stav: p.stav });
+  if (dryRun) return { plan: plan.map(verejne) };
+
+  // ---- vytvorenie kódov a odoslanie ----
+  const workshopSnap = await db.collection("workshops").doc(workshopId).get();
+  const workshopTitle = (workshopSnap.exists && workshopSnap.data().title) || WORKSHOPS_QUIZ[workshopId].title || workshopId;
+  const settings = await getSettings();
+  const dni = Number(settings.codeValidityDays) || 0;
+  const platnostDo = dni > 0
+    ? new Date(Date.now() + dni * 24 * 3600 * 1000).toLocaleDateString("sk-SK", { timeZone: "Europe/Bratislava" })
+    : null;
+  const kto = request.auth.token.email || null;
+
+  const results = [];
+  for (const p of plan) {
+    if (p.stav !== "ok") { results.push(verejne(p)); continue; }
+    try {
+      const orderRef = db.collection("orders").doc();
+      const now = FieldValue.serverTimestamp();
+      const participantName = fullName(p.firstName, p.lastName);
+      await orderRef.set({
+        name: participantName,
+        firstName: p.firstName,
+        lastName: p.lastName,
+        email: p.email,
+        workshopId,
+        amount: 0,
+        variableSymbol: null,
+        status: "code_sent",
+        paymentMethod: "free",
+        createdAt: now,
+        paidAt: now,
+        codeIssuedAt: now,
+        manual: true,
+        bulkBatch: skupina,
+      });
+      const code = await issueUniqueCode();
+      await db.collection("accessCodes").doc(code).set({
+        code, workshopId, orderId: orderRef.id,
+        firstName: p.firstName, lastName: p.lastName, participantName,
+        createdAt: FieldValue.serverTimestamp(), active: true,
+      });
+      const mail = await sendGiftCodeEmail({
+        to: p.email, name: p.firstName, code, workshopId, workshopTitle,
+        message: sprava, subject: predmet, validUntil: platnostDo,
+      });
+      await logOrderEvent(orderRef.id,
+        "Prístupový kód darovaný hromadne („" + skupina + "“), bez platby." +
+        (mail.ok ? "" : " E-mail sa NEPODARILO odoslať: " + mail.error), kto);
+      results.push(Object.assign(verejne(p), {
+        code, stav: mail.ok ? "odoslane" : "kod-bez-emailu", chyba: mail.error,
+      }));
+    } catch (err) {
+      console.error("Hromadné darovanie zlyhalo pre", p.email, err);
+      results.push(Object.assign(verejne(p), { stav: "chyba", chyba: String((err && err.message) || err).slice(0, 200) }));
+    }
+    // Šetrne k poštovému serveru: 40 e-mailov naraz by mohol vyhodnotiť
+    // ako rozosielanie nevyžiadanej pošty.
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  const odoslane = results.filter((r) => r.stav === "odoslane").length;
+  const bezEmailu = results.filter((r) => r.stav === "kod-bez-emailu").length;
+  await db.collection("activityLog").add({
+    type: "order",
+    note: "Hromadne darované kódy („" + skupina + "“) pre kurz " + workshopTitle + ": " +
+      odoslane + " odoslaných" + (bezEmailu ? ", " + bezEmailu + " kódov bez doručeného e-mailu" : "") +
+      ", " + (results.length - odoslane - bezEmailu) + " preskočených.",
+    by: kto,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return { results, platnostDo };
 });

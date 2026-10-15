@@ -1439,6 +1439,13 @@
             </div>
             <div class="field set-switch">
               <label>
+                <input type="checkbox" id="s-transfer-disabled" style="width:auto;margin-top:.25rem;">
+                <span><strong>Dočasne vypnúť platby bankovým prevodom</strong>
+                <span class="hint">Nové objednávky sa dajú zaplatiť len kartou. Objednávky, kde zákazník prevod už zvolil, sa spracujú ďalej a platbu prevodom nájdeme a spárujeme ako doteraz. Ak je vypnutá aj platba kartou, zákazník uvidí, že platby sú dočasne nedostupné.</span></span>
+              </label>
+            </div>
+            <div class="field set-switch">
+              <label>
                 <input type="checkbox" id="s-maintenance" style="width:auto;margin-top:.25rem;">
                 <span><strong>Režim údržby (verejný web nedostupný)</strong>
                 <span class="hint">Účastníci s existujúcim kódom sa naďalej vedia prihlásiť do kurzu — zablokuje sa len úvodná stránka, objednávka a prihlásenie.</span></span>
@@ -2940,6 +2947,7 @@ window.addEventListener("load", function () {
       document.getElementById("s-sound").checked = data.soundOnNewReg !== false;
       document.getElementById("s-stale-days").value = data.staleOrderDays ?? 3;
       document.getElementById("s-maintenance").checked = !!data.maintenanceMode;
+      document.getElementById("s-transfer-disabled").checked = !!data.transferDisabled;
       document.getElementById("s-backup-frequency").value = String(data.backupFrequencyDays || 0);
       document.getElementById("s-email-msg").value = data.emailCustomMessage || "";
       document.getElementById("s-remind-neverlogged").checked = !!data.remindNeverLoggedEnabled;
@@ -3193,6 +3201,7 @@ window.addEventListener("load", function () {
       soundOnNewReg: document.getElementById("s-sound").checked,
       staleOrderDays: Number(document.getElementById("s-stale-days").value) || 3,
       maintenanceMode: document.getElementById("s-maintenance").checked,
+      transferDisabled: document.getElementById("s-transfer-disabled").checked,
       backupFrequencyDays: Number(document.getElementById("s-backup-frequency").value) || 0,
       emailCustomMessage: document.getElementById("s-email-msg").value.trim(),
       remindNeverLoggedEnabled: document.getElementById("s-remind-neverlogged").checked,
