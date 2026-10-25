@@ -3070,7 +3070,9 @@ exports.runBackupNow = onCall({ timeoutSeconds: 300, memory: "512MiB" }, async (
   return result;
 });
 
-exports.scheduledBackup = onSchedule({ schedule: "every 24 hours", timeoutSeconds: 300, memory: "512MiB" }, async () => {
+// Spúšťa ju denná úloha cleanupVisits (jedna úloha v Cloud Scheduleri
+// namiesto dvoch — štvrtá úloha by už bola spoplatnená).
+async function runScheduledBackup() {
   const settingsSnap = await db.collection("settings").doc("general").get();
   const frequencyDays = Number(settingsSnap.exists ? settingsSnap.data().backupFrequencyDays : 0) || 0;
   if (frequencyDays <= 0) return; // automatická záloha je vypnutá
@@ -3082,7 +3084,7 @@ exports.scheduledBackup = onSchedule({ schedule: "every 24 hours", timeoutSecond
     if (lastDate && Date.now() - lastDate.getTime() < frequencyDays * 24 * 60 * 60 * 1000) return;
   }
   await generateBackupZip(true);
-});
+}
 
 exports.getBackupDownloadUrl = onCall(async (request) => {
   if (request.auth?.token?.admin !== true) {
@@ -4567,9 +4569,10 @@ exports.recordVisit = onCall(async (request) => {
 });
 
 // Denné upratovanie: staré záznamy sa mažú samé, aby databáza nerástla
-// donekonečna a aby sa údaje nedržali dlhšie, než je potrebné.
+// donekonečna a aby sa údaje nedržali dlhšie, než je potrebné. Po upratovaní
+// sa v tej istej úlohe spustí aj automatická záloha, ak je zapnutá.
 exports.cleanupVisits = onSchedule(
-  { schedule: "35 3 * * *", timeZone: "Europe/Bratislava" },
+  { schedule: "35 3 * * *", timeZone: "Europe/Bratislava", timeoutSeconds: 540, memory: "512MiB" },
   async () => {
     const dayMs = 24 * 3600 * 1000;
     const logCutoff = new Date(Date.now() - VISIT_LOG_DAYS * dayMs);
@@ -4604,6 +4607,13 @@ exports.cleanupVisits = onSchedule(
     }
 
     console.log("cleanupVisits: zmazaných " + removedLog + " záznamov návštev, " + removedVisitors + " denných odtlačkov");
+
+    // Zlyhanie zálohy nesmie znehodnotiť výsledok upratovania — zaznamenáme ho a skončíme.
+    try {
+      await runScheduledBackup();
+    } catch (err) {
+      console.error("Automatická záloha zlyhala:", err);
+    }
   }
 );
 
