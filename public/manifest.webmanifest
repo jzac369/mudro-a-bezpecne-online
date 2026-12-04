@@ -1,0 +1,17 @@
+{
+  "name": "DigiStart kurzy",
+  "short_name": "DigiStart",
+  "description": "Online kurzy bezpečne v online svete — prehľadne, v slovenčine a vlastným tempom.",
+  "lang": "sk",
+  "start_url": "prihlasenie.html?zdroj=app",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f6f3ec",
+  "theme_color": "#00305e",
+  "icons": [
+    { "src": "assets/app/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "assets/app/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "assets/app/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
